@@ -99,6 +99,34 @@ async def _rzp_fetch_payments(rp_order_id: str) -> list[dict]:
 
 # ── Endpoint 1: Create order ───────────────────────────────────────────────────
 
+FALLBACK_PLANS: dict[str, dict[str, Any]] = {
+    "rookie_pass_yearly": {
+        "id": "rookie_pass_yearly",
+        "display_name": "Rookie Pass — Annual",
+        "price_paise": 39900,  # ₹399
+        "duration_days": 365,
+        "currency": "INR",
+        "active": True,
+    },
+    "rookie_pass_4m": {
+        "id": "rookie_pass_4m",
+        "display_name": "Rookie Pass — 4 Months",
+        "price_paise": 49900,  # ₹499
+        "duration_days": 120,
+        "currency": "INR",
+        "active": True,
+    },
+    "rookie_pass_1m": {
+        "id": "rookie_pass_1m",
+        "display_name": "Rookie Pass — 1 Month",
+        "price_paise": 19900,  # ₹199
+        "duration_days": 30,
+        "currency": "INR",
+        "active": True,
+    },
+}
+
+
 class OrderIn(BaseModel):
     plan_id:  str = "rookie_pass_yearly"
     user_id:  str          # UUID — sent by the Next.js server route after auth
@@ -108,10 +136,23 @@ class OrderIn(BaseModel):
 @router.post("/orders")
 async def create_order(body: OrderIn) -> dict:
     # 1. Fetch plan from Supabase
-    plans = await _sb_get("plans", {"id": f"eq.{body.plan_id}", "select": "*"})
+    try:
+        plans = await _sb_get("plans", {"id": f"eq.{body.plan_id}", "select": "*"})
+    except Exception as e:
+        print(f"[create_order] Supabase plans fetch error: {e}")
+        plans = None
+
     if not plans:
-        raise HTTPException(404, "Plan not found")
-    plan = plans[0]
+        if body.plan_id in FALLBACK_PLANS:
+            plan = FALLBACK_PLANS[body.plan_id]
+        else:
+            raise HTTPException(404, "Plan not found")
+    else:
+        plan = plans[0]
+
+    # Ensure yearly rookie pass price is 39900 paise (₹399)
+    if body.plan_id == "rookie_pass_yearly" and plan.get("price_paise") != 39900:
+        plan["price_paise"] = 39900
 
     # 2. Create Razorpay order
     order_id = str(uuid.uuid4())

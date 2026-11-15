@@ -14,6 +14,7 @@ import hmac
 import json
 import os
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -102,8 +103,8 @@ async def _rzp_fetch_payments(rp_order_id: str) -> list[dict]:
 FALLBACK_PLANS: dict[str, dict[str, Any]] = {
     "rookie_pass_yearly": {
         "id": "rookie_pass_yearly",
-        "display_name": "Rookie Pass — Annual",
-        "price_paise": 39900,  # ₹399
+        "display_name": "Rookie pass yearly",
+        "price_paise": 99900,  # ₹999 base price (60% discount ₹399 during welcome/custom sale)
         "duration_days": 365,
         "currency": "INR",
         "active": True,
@@ -131,6 +132,70 @@ class OrderIn(BaseModel):
     plan_id:  str = "rookie_pass_yearly"
     user_id:  str          # UUID — sent by the Next.js server route after auth
     email:    str | None = None
+    custom_price_paise: int | None = None
+
+
+async def get_user_effective_price(
+    user_id: str,
+    plan_id: str,
+    base_price_paise: int,
+    passed_custom_price: int | None = None,
+) -> int:
+    """
+    Computes effective price in paise for a user:
+    1. Direct override if valid passed_custom_price > 0 (server route verified).
+    2. Active custom sale in public.user_custom_sales?
+    3. User signed up within last 48 hours (welcome offer 60% off = 39900 paise = ₹399)?
+    4. Otherwise base_price_paise (99900 paise = ₹999).
+    """
+    if plan_id != "rookie_pass_yearly":
+        return base_price_paise
+
+    now_ts = datetime.now(timezone.utc)
+    now_iso = now_ts.isoformat()
+
+    # 1. Check passed custom price if provided by authenticated Next.js proxy
+    if passed_custom_price and passed_custom_price > 0:
+        print(f"[get_user_effective_price] Using passed custom price: {passed_custom_price} paise")
+        return int(passed_custom_price)
+
+    # 2. Check active custom sale in user_custom_sales
+    try:
+        sales = await _sb_get("user_custom_sales", {
+            "user_id": f"eq.{user_id}",
+            "is_active": "eq.true",
+            "expires_at": f"gt.{now_iso}",
+            "order": "created_at.desc",
+            "limit": "1",
+        })
+        if sales and isinstance(sales, list) and len(sales) > 0:
+            custom_paise = sales[0].get("custom_price_paise")
+            if custom_paise and int(custom_paise) > 0:
+                print(f"[get_user_effective_price] Applied custom sale for user {user_id}: {custom_paise} paise")
+                return int(custom_paise)
+    except Exception as e:
+        print(f"[get_user_effective_price] user_custom_sales lookup exception: {e}")
+
+    # 3. Check 48h welcome sale from users table
+    try:
+        users = await _sb_get("users", {
+            "id": f"eq.{user_id}",
+            "select": "created_at",
+            "limit": "1",
+        })
+        if users and isinstance(users, list) and len(users) > 0 and users[0].get("created_at"):
+            raw_ts = str(users[0]["created_at"]).replace("Z", "+00:00")
+            created_dt = datetime.fromisoformat(raw_ts)
+            elapsed_sec = (now_ts - created_dt).total_seconds()
+            if 0 <= elapsed_sec < 48 * 3600:
+                print(f"[get_user_effective_price] User {user_id} in 48h welcome window ({elapsed_sec:.0f}s elapsed). Price: 39900 paise (₹399)")
+                return 39900  # 60% off welcome sale
+    except Exception as e:
+        print(f"[get_user_effective_price] welcome sale check exception: {e}")
+
+    # 4. Standard base price (99900 paise = ₹999)
+    print(f"[get_user_effective_price] Standard base price applied for user {user_id}: {base_price_paise} paise")
+    return base_price_paise
 
 
 @router.post("/orders")
@@ -150,16 +215,23 @@ async def create_order(body: OrderIn) -> dict:
     else:
         plan = plans[0]
 
-    # Ensure yearly rookie pass price is 39900 paise (₹399)
-    if body.plan_id == "rookie_pass_yearly" and plan.get("price_paise") != 39900:
-        plan["price_paise"] = 39900
+    # Resolve effective price dynamically (custom sale -> 48h welcome sale -> base price ₹999)
+    base_price = plan.get("price_paise", 99900)
+    effective_price = await get_user_effective_price(
+        body.user_id, body.plan_id, base_price, body.custom_price_paise
+    )
 
     # 2. Create Razorpay order
     order_id = str(uuid.uuid4())
     rp = await _rzp_create_order(
-        amount=plan["price_paise"],
+        amount=effective_price,
         receipt=order_id,
-        notes={"user_id": body.user_id, "plan_id": body.plan_id},
+        notes={
+            "user_id": body.user_id,
+            "plan_id": body.plan_id,
+            "product_name": "Rookie pass yearly",
+            "name": "Rookie.AI",
+        },
     )
 
     # 3. Persist to Supabase orders table
@@ -168,7 +240,7 @@ async def create_order(body: OrderIn) -> dict:
         "user_id":            body.user_id,
         "plan_id":            body.plan_id,
         "razorpay_order_id":  rp["id"],
-        "amount":             plan["price_paise"],
+        "amount":             effective_price,
         "currency":           "INR",
         "status":             "created",
     })
@@ -176,7 +248,7 @@ async def create_order(body: OrderIn) -> dict:
     return {
         "order_id":  rp["id"],   # Razorpay order id (rzp_...)
         "key_id":    RZP_KEY_ID,
-        "amount":    plan["price_paise"],
+        "amount":    effective_price,
         "currency":  "INR",
     }
 

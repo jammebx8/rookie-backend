@@ -31,6 +31,67 @@ GROQ_API_KEY: str = os.environ["GROQ_API_KEY"]
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_MODEL = "openai/gpt-oss-120b"
 
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://rzcizwacjexolkjjczbt.supabase.co")
+SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+
+BUDDY_COLUMNS = {
+    "1": "buddy_jeetu",
+    "2": "buddy_riya",
+    "3": "buddy_rei",
+    "4": "buddy_ritu",
+    "5": "buddy_shreya",
+    "6": "buddy_neha",
+}
+
+async def get_cached_buddy_solution(question_id: str, buddy_id: str) -> tuple[Optional[str], str]:
+    """Check jee_mains then jee_adv for an already-cached buddy solution."""
+    col = BUDDY_COLUMNS.get(buddy_id)
+    if not SUPABASE_KEY or not question_id or not col:
+        return None, "jee_mains"
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+    }
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        for table in ("jee_mains", "jee_adv"):
+            try:
+                r = await client.get(
+                    f"{SUPABASE_URL}/rest/v1/{table}",
+                    headers=headers,
+                    params={"question_id": f"eq.{question_id}", "select": f"question_id,{col}"},
+                )
+                if r.status_code == 200:
+                    rows = r.json()
+                    if rows and isinstance(rows, list):
+                        val = rows[0].get(col)
+                        if isinstance(val, str) and val.strip():
+                            return val, table
+                        return None, table
+            except Exception:
+                pass
+    return None, "jee_mains"
+
+async def save_cached_buddy_solution(table: str, question_id: str, buddy_id: str, solution_text: str) -> None:
+    """Persist generated buddy solution to Supabase to reuse and save AI cost."""
+    col = BUDDY_COLUMNS.get(buddy_id)
+    if not SUPABASE_KEY or not question_id or not col or not solution_text.strip():
+        return
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        try:
+            await client.patch(
+                f"{SUPABASE_URL}/rest/v1/{table}",
+                headers=headers,
+                params={"question_id": f"eq.{question_id}"},
+                json={col: solution_text},
+            )
+        except Exception:
+            pass
+
 app = FastAPI(title="Rookie Backend", version="1.0.0")
 
 app.add_middleware(
@@ -174,6 +235,12 @@ async def solution(req: SolutionRequest):
                 status_code=400,
                 detail="question_text, option_A/B/C/D, and solution are required",
             )
+
+        cached_table = "jee_mains"
+        if req.question_id and req.buddy_id:
+            cached_sol, cached_table = await get_cached_buddy_solution(req.question_id, req.buddy_id)
+            if cached_sol:
+                return {"solution": cached_sol, "cached": True}
 
         pct = pct_context(req)
 
@@ -339,7 +406,10 @@ Now explain the question naturally in {req.buddy_name}'s exact personality.
 
         messages = build_messages(prompt, req.buddy_system_prompt)
         groq_data = await call_groq(messages, req.model, temperature=0.5, max_tokens=2000)
-        return {"solution": first_choice(groq_data) or req.solution, "full_response": groq_data}
+        generated_sol = first_choice(groq_data)
+        if generated_sol and req.question_id and req.buddy_id:
+            await save_cached_buddy_solution(cached_table, req.question_id, req.buddy_id, generated_sol)
+        return {"solution": generated_sol or req.solution, "full_response": groq_data}
 
     # ── EXPLAIN LIKE A CHILD ──────────────────────────────────────────────
     elif req.action == "explain_5yr":

@@ -104,7 +104,7 @@ FALLBACK_PLANS: dict[str, dict[str, Any]] = {
     "rookie_pass_yearly": {
         "id": "rookie_pass_yearly",
         "display_name": "Rookie pass yearly",
-        "price_paise": 99900,  # ₹999 base price (60% discount ₹399 during welcome/custom sale)
+        "price_paise": 199900,  # ₹1,999 standard yearly price
         "duration_days": 365,
         "currency": "INR",
         "active": True,
@@ -145,8 +145,7 @@ async def get_user_effective_price(
     Computes effective price in paise for a user:
     1. Direct override if valid passed_custom_price > 0 (server route verified).
     2. Active custom sale in public.user_custom_sales?
-    3. User signed up within last 48 hours (welcome offer 60% off = 39900 paise = ₹399)?
-    4. Otherwise base_price_paise (99900 paise = ₹999).
+    3. Otherwise standard annual price (199900 paise = ₹1,999).
     """
     if plan_id != "rookie_pass_yearly":
         return base_price_paise
@@ -176,24 +175,7 @@ async def get_user_effective_price(
     except Exception as e:
         print(f"[get_user_effective_price] user_custom_sales lookup exception: {e}")
 
-    # 3. Check 48h welcome sale from users table
-    try:
-        users = await _sb_get("users", {
-            "id": f"eq.{user_id}",
-            "select": "created_at",
-            "limit": "1",
-        })
-        if users and isinstance(users, list) and len(users) > 0 and users[0].get("created_at"):
-            raw_ts = str(users[0]["created_at"]).replace("Z", "+00:00")
-            created_dt = datetime.fromisoformat(raw_ts)
-            elapsed_sec = (now_ts - created_dt).total_seconds()
-            if 0 <= elapsed_sec < 48 * 3600:
-                print(f"[get_user_effective_price] User {user_id} in 48h welcome window ({elapsed_sec:.0f}s elapsed). Price: 39900 paise (₹399)")
-                return 39900  # 60% off welcome sale
-    except Exception as e:
-        print(f"[get_user_effective_price] welcome sale check exception: {e}")
-
-    # 4. Standard base price (99900 paise = ₹999)
+    # 3. Standard base price (199900 paise = ₹1,999)
     print(f"[get_user_effective_price] Standard base price applied for user {user_id}: {base_price_paise} paise")
     return base_price_paise
 
@@ -215,8 +197,8 @@ async def create_order(body: OrderIn) -> dict:
     else:
         plan = plans[0]
 
-    # Resolve effective price dynamically (custom sale -> 48h welcome sale -> base price ₹999)
-    base_price = plan.get("price_paise", 99900)
+    # Resolve effective price dynamically (custom sale -> 24h ₹999 welcome -> standard base price ₹1,999)
+    base_price = 199900 if body.plan_id == "rookie_pass_yearly" else plan.get("price_paise", 199900)
     effective_price = await get_user_effective_price(
         body.user_id, body.plan_id, base_price, body.custom_price_paise
     )

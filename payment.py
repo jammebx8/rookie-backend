@@ -104,7 +104,7 @@ FALLBACK_PLANS: dict[str, dict[str, Any]] = {
     "rookie_pass_yearly": {
         "id": "rookie_pass_yearly",
         "display_name": "Rookie pass yearly",
-        "price_paise": 199900,  # ₹1,999 standard yearly price
+        "price_paise": 29900,  # ₹299 standard yearly price
         "duration_days": 365,
         "currency": "INR",
         "active": True,
@@ -197,8 +197,8 @@ async def create_order(body: OrderIn) -> dict:
     else:
         plan = plans[0]
 
-    # Resolve effective price dynamically (custom sale -> 24h ₹999 welcome -> standard base price ₹1,999)
-    base_price = 199900 if body.plan_id == "rookie_pass_yearly" else plan.get("price_paise", 199900)
+    # Resolve effective price dynamically (custom sale -> standard base price ₹299)
+    base_price = 29900 if body.plan_id == "rookie_pass_yearly" else plan.get("price_paise", 29900)
     effective_price = await get_user_effective_price(
         body.user_id, body.plan_id, base_price, body.custom_price_paise
     )
